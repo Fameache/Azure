@@ -4,6 +4,7 @@ import axios from 'axios';
 import dotenv from 'dotenv';
 import youtubedl from 'youtube-dl-exec';
 import axiosRetry from 'axios-retry';
+import jwt from "jsonwebtoken";
 
 dotenv.config();
 
@@ -31,6 +32,14 @@ const setStreamCache = (key, url) => {
         expires: Date.now() + 1000 * 60 * 60 * 24
     });
 };
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const editorialPath = path.join(__dirname, "editorial.json");
 
 app.use(cors());
 
@@ -232,6 +241,8 @@ const getSeasonEpisodes =
         }
 
     };
+
+
 
 const normalizeItem =
     async (
@@ -557,6 +568,362 @@ const normalizeItem =
 
     };
 
+    function verifyAdmin(req, res, next) {
+
+    const auth = req.headers.authorization;
+
+    if (!auth) {
+        return res.sendStatus(401);
+    }
+
+    const token = auth.split(" ")[1];
+
+    try {
+
+        jwt.verify(
+            token,
+            process.env.JWT_SECRET
+        );
+
+        next();
+
+    } catch {
+
+        res.sendStatus(403);
+
+    }
+
+}
+
+
+app.post("/api/pass", (req, res) => {
+    const { password } = req.body;
+
+    if (password !== process.env.ADMIN_PASSWORD) {
+        return res.status(401).json({
+            success: false,
+            message: "Wrong password"
+        });
+    }
+
+    const token = jwt.sign(
+        { admin: true },
+        process.env.JWT_SECRET,
+        {
+            expiresIn: "7d"
+        }
+    );
+
+    res.json({
+        success: true,
+        token
+    });
+});
+
+app.post("/api/editorial", verifyAdmin,  (req, res) => {
+
+    const {
+        movieId,
+        title,
+        description,
+        week
+    } = req.body;
+
+    if (!movieId || !description) {
+        return res.status(400).json({
+            success: false,
+            message: "Missing fields."
+        });
+    }
+
+    const data = {
+        movieId: Number(movieId),
+        title,
+        description,
+        week: Number(week),
+        updatedAt: new Date().toISOString()
+    };
+
+    fs.writeFile(
+        editorialPath,
+        JSON.stringify(data, null, 2),
+        (err) => {
+
+            if (err) {
+                console.error(err);
+
+                return res.status(500).json({
+                    success: false
+                });
+            }
+
+            res.json({
+                success: true
+            });
+
+        }
+    );
+
+});
+
+app.get('/api/most-popular/:type', async (req, res) => {
+
+    try {
+
+        const { type } = req.params;
+
+        let endpoint;
+        let params = {
+            language: "en-US",
+            sort_by: "popularity.desc",
+            include_adult: false,
+            page: 1
+        };
+
+
+        if (type === "movie") {
+
+            endpoint = "/discover/movie";
+
+        }
+
+        else if (type === "tv") {
+
+            endpoint = "/discover/tv";
+
+        }
+
+        else if (type === "anime") {
+
+            endpoint = "/discover/tv";
+
+            params = {
+                language: "en-US",
+                sort_by: "popularity.desc",
+                include_adult: false,
+                page: 1,
+                with_genres: 16,
+                with_origin_country: "JP",
+                with_original_language: "ja"
+            };
+
+        }
+
+        else if (type === "animation") {
+
+            endpoint = "/discover/movie";
+
+            params = {
+                language: "en-US",
+                sort_by: "popularity.desc",
+                include_adult: false,
+                page: 1,
+                with_genres: 16
+            };
+
+        }
+
+        else {
+
+            return res.status(400).json({
+                error: "Invalid type"
+            });
+
+        }
+
+
+        const cacheKey = `most_popular_${type}`;
+
+        const cached = getCache(cacheKey);
+
+        if (cached) {
+            return res.json(cached);
+        }
+
+
+        const response =
+            await tmdbClient.get(
+                endpoint,
+                {
+                    params
+                }
+            );
+
+
+        const results = await Promise.all(
+
+            response.data.results
+                .slice(0, 20)
+                .map(async item => {
+
+                    const mediaType =
+                        type === "anime"
+                            ? "tv"
+                            : type === "animation"
+                                ? "movie"
+                                : type;
+
+
+                    const details =
+                        await getFullDetails(
+                            mediaType,
+                            item.id
+                        );
+
+
+                    const logos =
+                        details?.images?.logos || [];
+
+
+                    const logo =
+                        logos.find(
+                            l => l.iso_639_1 === "en"
+                        )
+                        ||
+                        logos.find(
+                            l => l.iso_639_1 === null
+                        )
+                        ||
+                        logos.sort(
+                            (a, b) =>
+                                (b.vote_average || 0) -
+                                (a.vote_average || 0)
+                        )[0]
+                        ||
+                        null;
+
+
+                    return {
+
+                        id: item.id,
+
+
+                        mediaType,
+
+
+                        title:
+                            item.title || item.name,
+
+
+                        rating:
+                            item.vote_average
+                                ? Number(
+                                    item.vote_average.toFixed(1)
+                                )
+                                : 0,
+
+
+                        year:
+                            item.first_air_date
+                                ? new Date(
+                                    item.first_air_date
+                                ).getFullYear()
+                                :
+                                item.release_date
+                                    ? new Date(
+                                        item.release_date
+                                    ).getFullYear()
+                                    :
+                                    null,
+
+
+                        poster:
+                            item.poster_path
+                                ? `https://image.tmdb.org/t/p/w500${item.poster_path}`
+                                : null,
+
+
+                        backdrop:
+                            item.backdrop_path
+                                ? `https://image.tmdb.org/t/p/original${item.backdrop_path}`
+                                : null,
+
+
+                        logoUrl:
+                            logo
+                                ? `https://image.tmdb.org/t/p/original${logo.file_path}`
+                                : null,
+
+
+                        overview:
+                            item.overview || ""
+
+                    };
+
+                })
+
+        );
+
+
+        const finalData = {
+            results
+        };
+
+
+        setCache(
+            cacheKey,
+            finalData,
+            1000 * 60 * 10
+        );
+
+
+        res.json(finalData);
+
+
+    }
+
+    catch (err) {
+
+        console.log(err.message);
+
+        res.status(500).json({
+            error: "Failed most popular"
+        });
+
+    }
+
+});
+
+app.get("/api/subtitles/:id", async (req, res) => {
+
+    try {
+
+        const { id } = req.params;
+
+        const response = await axios.get(
+            "https://sub.wyzie.ru/search",
+            {
+                params: {
+                    id: id,
+                    key: process.env.WYZIE_KEY
+                }
+            }
+        );
+
+
+        res.json(response.data);
+
+
+    } catch (err) {
+
+        console.log(
+            "STATUS:",
+            err.response?.status
+        );
+
+        console.log(
+            "DATA:",
+            err.response?.data
+        );
+
+        res.status(500).json({
+            error: "subtitle failed"
+        });
+
+    }
+
+});
+
 app.get(
     '/api/stream/:key',
     async (
@@ -736,118 +1103,199 @@ app.get(
 
     }
 );
+
+app.get("/api/recommend", async (req, res) => {
+    try {
+        const genres = req.query.genres;
+
+        const response = await axios.get(
+            "https://api.themoviedb.org/3/discover/movie",
+            {
+                headers: {
+                    Authorization: `Bearer ${TMDB_ACCESS_TOKEN}`
+                },
+                params: {
+                    with_genres: genres,
+                    sort_by: "popularity.desc",
+                    include_adult: false,
+                    language: "en-US",
+                    page: 1
+                }
+            }
+        );
+
+        res.json(response.data);
+
+    } catch (err) {
+        console.log(err);
+        res.status(500).json({ error: "Recommendation failed" });
+    }
+});
+
 app.get("/api/trending", async (req, res) => {
     try {
-        const cacheKey = "trending";
+        const cacheKey = "animation_movies";
 
         const cached = getCache(cacheKey);
         if (cached) return res.json(cached);
 
-        const response = await tmdbClient.get("/trending/all/day", {
+
+        const response = await tmdbClient.get("/discover/movie", {
             params: {
                 language: "en-US",
-                include_adult: false
+
+                include_adult: false,
+
+
+                sort_by: "popularity.desc",
+
+                // avoid random low quality movies
+                vote_count_gte: 100,
+
+                // only released movies
+                release_date_lte: new Date()
+                    .toISOString()
+                    .split("T")[0]
             }
         });
 
+
         const raw = response.data.results || [];
 
-        const BASIC_BAD_KEYWORDS = [
-            "sex",
-            "sexual",
-            "nudity",
-            "addiction",
-            "abuse",
-            "escort",
-            "stripper",
-            "explicit"
-        ];
-
-        const filtered = raw.filter(
-            item =>
-                (item.media_type === "movie" || item.media_type === "tv") &&
-                item.vote_average
-        );
 
         const enriched = await Promise.all(
-            filtered.map(async item => {
+            raw.map(async movie => {
+
                 try {
-                    const details = await getFullDetails(item.media_type, item.id);
 
-                    const genres =
-                        details?.genres?.map(g => g.name.toLowerCase()) || [];
+                    const details =
+                        await getFullDetails(
+                            "movie",
+                            movie.id
+                        );
 
-                    const text = (
-                        `${item.title || item.name} ${item.overview || ""}`
-                    ).toLowerCase();
 
-                    const isBad =
-                        BASIC_BAD_KEYWORDS.some(k => text.includes(k));
+                    const logos =
+                        details?.images?.logos || [];
 
-                    if (isBad) return null;
-
-                    const logos = details?.images?.logos || [];
 
                     const logo =
-                        logos.find(l => l.iso_639_1 === "en") ||
-                        logos.find(l => l.iso_639_1 === null) ||
-                        logos.sort(
-                            (a, b) => (b.vote_average || 0) - (a.vote_average || 0)
-                        )[0] ||
+                        logos.find(
+                            l => l.iso_639_1 === "en"
+                        ) ||
+                        logos.find(
+                            l => l.iso_639_1 === null
+                        ) ||
                         null;
 
+
+
                     return {
-                        id: item.id,
-                        mediaType: item.media_type,
-                        title: item.media_type === "tv" ? item.name : item.title,
+
+                        id: movie.id,
+
+                        mediaType: "movie",
+
+
+                        title:
+                            movie.title,
+
 
                         year:
-                            item.media_type === "tv"
-                                ? item.first_air_date
-                                    ? new Date(item.first_air_date).getFullYear()
-                                    : "N/A"
-                                : item.release_date
-                                    ? new Date(item.release_date).getFullYear()
-                                    : "N/A",
+                            movie.release_date
+                                ? new Date(
+                                    movie.release_date
+                                ).getFullYear()
+                                : "N/A",
 
-                        rating: item.vote_average
-                            ? Number(item.vote_average.toFixed(1))
-                            : 0,
 
-                        backdropPath: item.backdrop_path
-                            ? `https://image.tmdb.org/t/p/original${item.backdrop_path}`
-                            : null,
+                        rating:
+                            Number(
+                                movie.vote_average
+                                    ?.toFixed(1) || 0
+                            ),
 
-                        overview: item.overview || "",
 
-                        logoUrl: logo
-                            ? `https://image.tmdb.org/t/p/original${logo.file_path}`
-                            : null,
 
-                        genres
+                        backdropPath:
+                            movie.backdrop_path
+                                ? `https://image.tmdb.org/t/p/original${movie.backdrop_path}`
+                                : null,
+
+
+
+                        overview:
+                            movie.overview || "",
+
+
+
+                        logoUrl:
+                            logo
+                                ? `https://image.tmdb.org/t/p/original${logo.file_path}`
+                                : null,
+
+
+
+                        genres:
+                            details?.genres?.map(
+                                g => g.name.toLowerCase()
+                            ) || []
+
                     };
-                } catch {
-                    return null;
+
+
+                } catch (err) {
+
+                    console.log("TRENDING ERROR:");
+                    console.log(err.response?.data || err.message);
+
+                    res.status(500).json({
+                        error: err.message
+                    });
                 }
+
             })
         );
 
-        const results = enriched
-            .filter(Boolean)
-            .filter(m => m.rating >= 6.5)
-            .slice(0, 10);
 
-        const finalData = { results };
 
-        setCache(cacheKey, finalData, 1000 * 60 * 10);
+        const results =
+            enriched
+                .filter(Boolean)
+                .filter(
+                    m => m.rating >= 6.5
+                )
+                .slice(0, 20);
+
+
+
+        const finalData = {
+            results
+        };
+
+
+
+        setCache(
+            cacheKey,
+            finalData,
+            1000 * 60 * 10
+        );
+
+
 
         res.json(finalData);
 
+
+
     } catch (err) {
+
         console.log(err.message);
+
+
         res.status(500).json({
-            error: "Failed trending"
+            error: "Failed animation movies"
         });
+
     }
 });
 
@@ -876,49 +1324,153 @@ app.get('/proxy-image', async (req, res) => {
         res.status(500).send(err.message);
     }
 });
-app.get('/api/netflix', async (req, res) => {
 
+
+// providers stuff i dont know what to call it anyways this fetches selected provider movies and stuff (metadatas)
+// array list of providers from tmdb yeh
+const PROVIDERS = {
+    netflix: {
+        type: 'tv',
+        params: {
+            with_watch_providers: 8,
+            watch_region: 'IN',
+            with_watch_monetization_types: 'flatrate'
+        }
+    },
+
+    prime: {
+        type: 'tv',
+        params: {
+            with_watch_providers: 119,
+            watch_region: 'IN',
+            with_watch_monetization_types: 'flatrate'
+        }
+    },
+
+    disney: {
+        type: 'movie',
+        params: {
+            with_companies: 2
+        }
+    },
+
+    apple: {
+        type: 'tv',
+        params: {
+            with_watch_providers: 350,
+            watch_region: 'IN',
+            with_watch_monetization_types: 'flatrate'
+        }
+    },
+
+    pixar: {
+        type: 'movie',
+        params: {
+            with_companies: 3
+        }
+    },
+
+    marvel: {
+        type: 'movie',
+        params: {
+            with_companies: 420
+        }
+    },
+
+    dreamworks: {
+        type: 'movie',
+        params: {
+            with_companies: 521
+        }
+    },
+
+    anime: {
+        type: 'tv',
+        params: {
+            with_genres: 16,
+            with_original_language: 'ja'
+        }
+    }
+}
+
+app.get('/api/category/:name', async (req, res) => {
     try {
 
+        const { name } = req.params;
+
+        const category =
+            PROVIDERS[name.toLowerCase()];
+
+        if (!category) {
+            return res.status(404).json({
+                error: 'Category not found'
+            });
+        }
+
         const cacheKey =
-            'netflix';
+            `category_${name.toLowerCase()}`;
 
         const cached =
             getCache(cacheKey);
 
-        if (cached)
+        if (cached) {
             return res.json(cached);
+        }
 
         const response =
             await tmdbClient.get(
-                '/discover/tv',
+                `/discover/${category.type}`,
                 {
                     params: {
                         language: 'en-US',
-                        with_watch_providers: 8,
-                        watch_region: 'IN',
-                        with_watch_monetization_types: 'flatrate',
-                        sort_by: 'popularity.desc'
+                        sort_by: 'popularity.desc',
+                        include_adult: false,
+                        page: 1,
+                        ...category.params
                     }
                 }
             );
 
-        const raw =
-            response.data.results || [];
+        const results = await Promise.all(
 
-        const results =
-            await Promise.all(
+            (response.data.results || [])
 
-                raw.slice(0, 20).map(
-                    async item => {
+                .filter(item =>
+                    item.poster_path ||
+                    item.backdrop_path
+                )
+
+                .slice(0, 20)
+
+                .map(async item => {
+
+                    try {
 
                         const details =
                             await getFullDetails(
-                                'tv',
+                                category.type,
                                 item.id
                             );
 
+                        const logos =
+                            details?.images?.logos || [];
 
+                        const logo =
+                            logos.find(
+                                l => l.iso_639_1 === 'en'
+                            )
+                            ||
+                            logos.find(
+                                l => l.iso_639_1 === null
+                            )
+                            ||
+                            logos.sort(
+                                (a, b) =>
+                                    (b.vote_average || 0) -
+                                    (a.vote_average || 0)
+                            )[0]
+                            ||
+                            null;
 
                         return {
 
@@ -926,24 +1478,91 @@ app.get('/api/netflix', async (req, res) => {
                                 item.id,
 
                             mediaType:
-                                'tv',
+                                category.type,
 
+                            title:
+                                category.type === 'tv'
+                                    ? item.name
+                                    : item.title,
+
+                            rating:
+                                item.vote_average
+                                    ? Number(
+                                        item.vote_average.toFixed(1)
+                                    )
+                                    : 0,
+
+                            year:
+                                category.type === 'tv'
+                                    ? (
+                                        item.first_air_date
+                                            ? new Date(
+                                                item.first_air_date
+                                            ).getFullYear()
+                                            : null
+                                    )
+                                    : (
+                                        item.release_date
+                                            ? new Date(
+                                                item.release_date
+                                            ).getFullYear()
+                                            : null
+                                    ),
 
                             posterPath:
-
                                 item.poster_path
-
                                     ? `https://image.tmdb.org/t/p/w500${item.poster_path}`
-
                                     : null,
 
+                            backdropPath:
+                                item.backdrop_path
+                                    ? `https://image.tmdb.org/t/p/original${item.backdrop_path}`
+                                    : null,
+
+                            overview:
+                                item.overview || '',
+
+                            logoUrl:
+                                logo
+                                    ? `https://image.tmdb.org/t/p/original${logo.file_path}`
+                                    : null
 
                         };
 
                     }
-                )
 
-            );
+                    catch {
+
+                        return {
+
+                            id:
+                                item.id,
+
+                            mediaType:
+                                category.type,
+
+                            posterPath:
+                                item.poster_path
+                                    ? `https://image.tmdb.org/t/p/w500${item.poster_path}`
+                                    : null,
+
+                            backdropPath:
+                                item.backdrop_path
+                                    ? `https://image.tmdb.org/t/p/original${item.backdrop_path}`
+                                    : null,
+
+
+
+                            logoUrl:
+                                null
+
+                        };
+
+                    }
+
+                })
+
+        );
 
         const finalData = {
             results
@@ -961,21 +1580,23 @@ app.get('/api/netflix', async (req, res) => {
 
     catch (err) {
 
-        console.log(err.message);
+        console.log(
+            'CATEGORY_ERROR:',
+            err.message
+        );
 
         res.status(500).json({
-            error: 'Failed'
+            error: 'Failed category fetch'
         });
 
     }
-
 });
 
 app.get("/api/top-today", async (req, res) => {
     try {
         const cacheKey = "top_today";
 
-        const cached = cache.get(cacheKey);
+        const cached = getCache(cacheKey);
         if (cached) return res.json(cached);
 
         const [moviesRes, tvRes] = await Promise.all([
@@ -993,100 +1614,148 @@ app.get("/api/top-today", async (req, res) => {
             })
         ]);
 
+        const formatItem = async (item, mediaType) => {
 
-        const formatMovie = async (item) => {
+            const details = await getFullDetails(
+                mediaType,
+                item.id
+            );
 
-            return {
-                id: item.id,
-                mediaType: "movie",
-                title: item.title,
+            const logos =
+                details?.images?.logos || [];
 
-
-                rating: item.vote_average ? +item.vote_average.toFixed(1) : 0,
-                year: item.release_date
-                    ? new Date(item.release_date).getFullYear()
-                    : "N/A",
-                poster:
-
-                    item.poster_path
-
-                        ? `https://image.tmdb.org/t/p/w500${item.poster_path}`
-
-                        : null,
-            };
-        };
-
-        const formatTv = async (item) => {
+            const logo =
+                logos.find(l => l.iso_639_1 === "en")
+                ||
+                logos.find(l => l.iso_639_1 === null)
+                ||
+                logos.sort(
+                    (a, b) =>
+                        (b.vote_average || 0) -
+                        (a.vote_average || 0)
+                )[0]
+                ||
+                null;
 
             return {
                 id: item.id,
-                mediaType: "tv",
-                title: item.name,
 
-                rating: item.vote_average ? +item.vote_average.toFixed(1) : 0,
-                year: item.first_air_date
-                    ? new Date(item.first_air_date).getFullYear()
-                    : "N/A",
+                mediaType,
+
+                title:
+                    mediaType === "tv"
+                        ? item.name
+                        : item.title,
+
+                rating:
+                    item.vote_average
+                        ? +item.vote_average.toFixed(1)
+                        : 0,
+
+                year:
+                    mediaType === "tv"
+                        ? (
+                            item.first_air_date
+                                ? new Date(item.first_air_date).getFullYear()
+                                : null
+                        )
+                        : (
+                            item.release_date
+                                ? new Date(item.release_date).getFullYear()
+                                : null
+                        ),
+
                 poster:
-
                     item.poster_path
-
                         ? `https://image.tmdb.org/t/p/w500${item.poster_path}`
-
                         : null,
+
+                backdrop:
+                    item.backdrop_path
+                        ? `https://image.tmdb.org/t/p/original${item.backdrop_path}`
+                        : null,
+
+                logoUrl:
+                    logo
+                        ? `https://image.tmdb.org/t/p/original${logo.file_path}`
+                        : null
             };
         };
 
         const movies = (moviesRes.data.results || [])
-            .filter(m => !m.adult && m.original_language === "en");
+            .filter(m => !m.adult);
 
-        const tvShows = (tvRes.data.results || [])
-            .filter(t => t.original_language === "en");
+        const tvShows = (tvRes.data.results || []);
 
         const formattedMovies = await Promise.all(
-            movies.map(formatMovie)
+            movies.map(movie =>
+                formatItem(movie, "movie")
+            )
         );
 
         const formattedTv = await Promise.all(
-            tvShows.map(formatTv)
+            tvShows.map(show =>
+                formatItem(show, "tv")
+            )
         );
 
-        const merged = [...formattedMovies, ...formattedTv]
+        const merged = [
+            ...formattedMovies,
+            ...formattedTv
+        ]
             .sort((a, b) => b.rating - a.rating)
-            .slice(0, 10);
+            .slice(0, 20);
 
-        const response = { results: merged };
+        const finalData = {
+            results: merged
+        };
 
-        cache.set(cacheKey, response, 1000 * 60 * 5);
+        setCache(
+            cacheKey,
+            finalData,
+            1000 * 60 * 10
+        );
 
-        res.json(response);
+        res.json(finalData);
 
     } catch (err) {
-        console.log("TOP_TODAY_ERROR:", err.message);
+
+        console.log(
+            "TOP_TODAY_ERROR:",
+            err.message
+        );
 
         res.status(500).json({
-            error: "Failed top English content"
+            error: "Failed top today fetch"
         });
+
     }
 });
 
 app.get('/api/type', async (req, res) => {
     try {
+
         const cacheKey = 'english_comedy_simple';
 
         const cached = getCache(cacheKey);
-        if (cached) return res.json(cached);
 
-        const response = await tmdbClient.get('/discover/movie', {
-            params: {
-                language: 'en-US',
-                sort_by: 'popularity.desc',
-                include_adult: false,
-                with_genres: 35,
-                with_original_language: 'en',
-                page: 1
+        if (cached) {
+            return res.json(cached);
+        }
+
+        const response = await tmdbClient.get(
+            '/discover/movie',
+            {
+                params: {
+                    language: 'en-US',
+                    sort_by: 'popularity.desc',
+                    include_adult: false,
+                    with_genres: 35,
+                    with_original_language: 'en',
+                    page: 1
+                }
             }
-        });
+        );
 
         const raw = (response.data.results || [])
             .filter(item =>
@@ -1095,24 +1764,80 @@ app.get('/api/type', async (req, res) => {
             )
             .slice(0, 20);
 
-        const results = raw.map(item => ({
-            id: Number(item.id),
-            poster: item.poster_path
-                ? `https://image.tmdb.org/t/p/original${item.poster_path}`
-                : null
-        }));
+        const results = await Promise.all(
 
-        const finalData = { results };
+            raw.map(async item => {
 
-        setCache(cacheKey, finalData, 1000 * 60 * 10);
+                const details =
+                    await getFullDetails(
+                        'movie',
+                        item.id
+                    );
 
-        return res.json(finalData);
+                const logos =
+                    details?.images?.logos || [];
+
+                const logo =
+                    logos.find(
+                        l => l.iso_639_1 === 'en'
+                    )
+                    ||
+                    logos.find(
+                        l => l.iso_639_1 === null
+                    )
+                    ||
+                    logos.sort(
+                        (a, b) =>
+                            (b.vote_average || 0) -
+                            (a.vote_average || 0)
+                    )[0]
+                    ||
+                    null;
+
+                return {
+                    id: item.id,
+
+                    mediaType: 'movie',
+
+                    poster:
+                        item.poster_path
+                            ? `https://image.tmdb.org/t/p/original${item.poster_path}`
+                            : null,
+
+                    backdrop:
+                        item.backdrop_path
+                            ? `https://image.tmdb.org/t/p/original${item.backdrop_path}`
+                            : null,
+
+                    logoUrl:
+                        logo
+                            ? `https://image.tmdb.org/t/p/original${logo.file_path}`
+                            : null
+                };
+            })
+
+        );
+
+        const finalData = {
+            results
+        };
+
+        setCache(
+            cacheKey,
+            finalData,
+            1000 * 60 * 10
+        );
+
+        res.json(finalData);
 
     } catch (err) {
+
         console.log(err.message);
-        return res.status(500).json({
+
+        res.status(500).json({
             error: 'Failed comedy fetch'
         });
+
     }
 });
 
@@ -1398,8 +2123,8 @@ app.get('/api/:type/:id', async (req, res) => {
 
             rating: data.vote_average,
 
-            genres:
-                data.genres?.map(g => g.name) || [],
+            genres: data.genres?.map(g => g.name) || [],
+            genreObjects: data.genres || [],
 
             year:
                 type === 'tv'
@@ -1608,6 +2333,271 @@ app.post('/api/continue', async (req, res) => {
 
 });
 
+app.get(
+    "/api/intro/:tmdbId/:season/:episode",
+    async (req, res) => {
+
+        try {
+
+            const {
+                tmdbId,
+                season,
+                episode
+            } = req.params;
+
+            const response =
+                await axios.get(
+                    "https://api.theintrodb.org/v3/media",
+                    {
+                        params: {
+                            tmdb_id: tmdbId,
+                            season,
+                            episode
+                        }
+                    }
+                );
+
+            res.json(response.data);
+
+        }
+
+        catch (err) {
+
+            console.log(err.message);
+
+            res.status(500).json({
+                error: "Failed to fetch intro data"
+            });
+
+        }
+
+    }
+);
+
+
+
+
+app.get('/explore/:type', async (req, res) => {
+
+    const { type } = req.params;
+
+    const {
+        page = 1,
+        sort = "popular",
+        safe = "false"
+    } = req.query;
+
+    let endpoint;
+
+    switch (type) {
+
+        case "movies":
+
+            if (sort === "popular") {
+
+                endpoint =
+                    `discover/movie?sort_by=popularity.desc&with_original_language=en&include_adult=false&page=${page}`;
+
+            }
+
+            else if (sort === "top_rated") {
+
+                endpoint =
+                    `discover/movie?sort_by=vote_average.desc&vote_count.gte=1000&with_original_language=en&include_adult=false&page=${page}`;
+
+            }
+
+            else {
+
+                endpoint =
+                    `discover/movie?with_genres=${sort}&with_original_language=en&include_adult=false&page=${page}`;
+
+            }
+
+            break;
+
+        case "tv":
+
+            if (sort === "popular") {
+
+                endpoint =
+                    `discover/tv?sort_by=popularity.desc&with_original_language=en&page=${page}`;
+
+            }
+
+            else if (sort === "top_rated") {
+
+                endpoint =
+                    `discover/tv?sort_by=vote_average.desc&vote_count.gte=500&with_original_language=en&page=${page}`;
+
+            }
+
+            else {
+
+                endpoint =
+                    `discover/tv?with_genres=${sort}&with_original_language=en&page=${page}`;
+
+            }
+
+            break;
+
+        case "anime":
+
+            if (sort === "popular") {
+
+                endpoint =
+                    `discover/tv?with_genres=16&with_origin_country=JP&sort_by=popularity.desc&page=${page}`;
+
+            }
+
+            else if (sort === "top_rated") {
+
+                endpoint =
+                    `discover/tv?with_genres=16&with_origin_country=JP&sort_by=vote_average.desc&vote_count.gte=100&page=${page}`;
+
+            }
+
+            else {
+
+                endpoint =
+                    `discover/tv?with_genres=16,${sort}&with_origin_country=JP&page=${page}`;
+
+            }
+
+            break;
+
+        default:
+
+            return res.status(400).json({
+                success: false,
+                message: "Invalid type"
+            });
+
+    }
+
+    const BAD_WORDS = [
+        "porn",
+        "xxx",
+        "sex",
+        "sexual",
+        "nudity",
+        "rape",
+        "explicit",
+        "erotic"
+    ];
+
+    const BAD_GENRES = [27, 80, 10752];
+
+    const isSafe = (item) => {
+
+        if (item.adult) return false;
+
+        const text =
+            `${item.title || ""} ${item.name || ""} ${item.overview || ""}`
+                .toLowerCase();
+
+        if (
+            BAD_WORDS.some(word =>
+                text.includes(word)
+            )
+        ) {
+            return false;
+        }
+
+        if (
+            safe === "true" &&
+            item.genre_ids?.some(id =>
+                BAD_GENRES.includes(id)
+            )
+        ) {
+            return false;
+        }
+
+        return true;
+
+    };
+
+    try {
+
+        console.log("TYPE:", type);
+        console.log("SORT:", sort);
+        console.log("ENDPOINT:", endpoint);
+
+        const response = await fetch(
+            `https://api.themoviedb.org/3/${endpoint}`,
+            {
+                headers: {
+                    Authorization: `Bearer ${TMDB_ACCESS_TOKEN}`
+                }
+            }
+        );
+
+        if (!response.ok) {
+
+            return res.status(response.status).json({
+                success: false,
+                message: "TMDB request failed"
+            });
+
+        }
+
+        const data = await response.json();
+
+        const results = (data.results || [])
+            .filter(isSafe)
+            .map(item => ({
+                id: item.id,
+                title: item.title || item.name,
+                overview: item.overview,
+                poster: item.poster_path,
+                backdrop: item.backdrop_path
+                    ? `https://image.tmdb.org/t/p/original${item.backdrop_path}`
+                    : null,
+                rating: item.vote_average,
+                mediaType: type,
+                adult: item.adult || false,
+                genreIds: item.genre_ids || []
+            }));
+
+        res.json({
+            success: true,
+            page: data.page,
+            totalPages: data.total_pages,
+            results
+        });
+
+    }
+
+    catch (err) {
+
+        console.error(err);
+
+        res.status(500).json({
+            success: false,
+            error: "Failed to explore media items"
+        });
+
+    }
+
+});
+
+
+app.get("/api/editorial", (req, res) => {
+
+    fs.readFile(editorialPath, "utf8", (err, data) => {
+
+        if (err) {
+            return res.status(500).json({
+                success: false
+            });
+        }
+
+        res.json(JSON.parse(data));
+
+    });
+
+});
+
 process.on(
     'unhandledRejection',
     console.error
@@ -1617,6 +2607,9 @@ process.on(
     'uncaughtException',
     console.error
 );
+
+
+
 
 app.listen(
     PORT,
