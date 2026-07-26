@@ -1,2 +1,5 @@
-node_modules
 INTRODB_API_KEY=theintrodb:user_3EwkrxFFYquW94ixqPTMv8Cgxkx:fXoPIfB0NO06Rf2qTiG6YwX5QxRE4B8m7n-F16_m4ow
+node_modules/
+.env
+.env.*
+npm-debug.log
